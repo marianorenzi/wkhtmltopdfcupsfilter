@@ -1,4 +1,5 @@
-#! /bin/bash
+#!/usr/bin/env bash
+# CUPS HTML-to-PDF filter. Custom receipt sizes use content-dependent height.
 
 # Get an attribute from the ppd file
 getAttribute () {
@@ -20,56 +21,60 @@ getAttribute () {
   echo "$VALUE"
 }
 
-# Get dimensions from a specific PageSize entry
+# Read explicit paper dimensions first; otherwise inspect the PageSize command.
 getPddPageSize () {
-  SIZE=$1
-  
-  VALUE=`grep "^\*PageSize[[:space:]]$SIZE" "$PPD"`
-  if [ $? -ne 0 ]; then
-    exit 1
+  local size=$1 value regex
+  value=$(awk -v size="$size" '
+    $1 == "*PaperDimension" {
+      key = $2
+      sub(/[:/].*$/, "", key)
+      if (key == size) {
+        sub(/^[^:]*:[[:space:]]*"/, "")
+        sub(/".*$/, "")
+        print
+        exit
+      }
+    }
+  ' "$PPD")
+  regex='^[[:space:]]*([0-9]+([.][0-9]+)?)[[:space:]]+([0-9]+([.][0-9]+)?)[[:space:]]*$'
+  if [[ "$value" =~ $regex ]]; then
+    echo "${BASH_REMATCH[1]} ${BASH_REMATCH[3]}"
+    return
   fi
-  
-  regex="PageSize[[:space:]]$SIZE.+:[[:space:]]\"<<\/PageSize\[([0-9]+)[[:space:]]([0-9]+)\]>>setpagedevice\""
-  if [[ ! "${VALUE}" =~ $regex ]]; then
-    echo "DEBUG: getPddPageSize RegEx failed. $regex" >&2
-    exit 1
+
+  value=$(awk -v size="$size" '
+    $1 == "*PageSize" {
+      key = $2
+      sub(/[:/].*$/, "", key)
+      if (key == size) { print; exit }
+    }
+  ' "$PPD")
+  # Other dictionary entries (HWResolution, ImagingBBox, ...) may follow PageSize.
+  regex='/PageSize[[:space:]]*\[[[:space:]]*([0-9]+([.][0-9]+)?)[[:space:]]+([0-9]+([.][0-9]+)?)[[:space:]]*\]'
+  if [[ "$value" =~ $regex ]]; then
+    echo "${BASH_REMATCH[1]} ${BASH_REMATCH[3]}"
+  else
+    echo "ERROR: Cannot read paper dimensions for $size from $PPD" >&2
+    return 1
   fi
-  echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
 }
 
 # Get an option for the document: either default ppd attribute or user-provided value
 getOption () {
-  OPTION=$1
-  VALUE=$(getAttribute Default$OPTION)
-
-  if [ -n "$OPTIONS" ]
-  then
-    # Case of the very first option
-    if [ -z "${OPTIONS/$OPTION=*}" ]
-    then
-      VALUE=${OPTIONS#$OPTION=}
-      VALUE=${VALUE%% *}
-    fi
-    # Case of other options
-    if [ -z "${OPTIONS/* $OPTION=*}" ]
-    then
-      VALUE=${OPTIONS##* $OPTION=}
-      VALUE=${VALUE%% *}
-    fi
-
-    # Boolean options
-    if [ -z "${OPTIONS/* $OPTION *}" ]
-    then
-      VALUE=True
-    fi
-    if [ -z "${OPTIONS/* no$OPTION *}" ]
-    then
-      VALUE=False
-    fi
-  fi
-
-  echo "DEBUG: Option $OPTION value is $VALUE" >&2
-  echo "$VALUE"
+  local option=$1 fallback=${2:-} value token
+  local -a job_options
+  value=$(getAttribute "Default$option") || value=$fallback
+  # These options have single-token values (paper sizes and booleans).
+  read -r -a job_options <<< "$OPTIONS"
+  for token in "${job_options[@]}"; do
+    case "$token" in
+      "$option"=*) value=${token#*=} ;;
+      "$option") value=True ;;
+      "no$option") value=False ;;
+    esac
+  done
+  echo "DEBUG: Option $option value is $value" >&2
+  echo "$value"
 }
 
 # Get an option for the document and check that it is a number
@@ -86,7 +91,7 @@ getOptionNumber () {
   echo "$VALUE"
 }
 
-# Convert from points (1/72 of inch) to 1/100th of mm
+# Convert supported units to millimetres, with one decimal place.
 any2mm() {  
   NUM=$1
   case "$2" in
@@ -157,14 +162,14 @@ cupsPageSizeHandle() {
     Letter) ;;
     Tabloid) ;;
     Custom.*)
-      regex="^Custom.([0-9]+)x([0-9]+)(\w+)?"
+      regex='^Custom[.]([0-9]+([.][0-9]+)?)x([0-9]+([.][0-9]+)?)(mm|cm|m|in|ft|pt)?$'
       if [[ "${PAGESIZE}" =~ $regex ]]; then
         CUSTOMPAGE=true
         PAGEWIDTH="${BASH_REMATCH[1]}"
-        PAGEHEIGHT="${BASH_REMATCH[2]}"
-        PAGEUNIT="${BASH_REMATCH[3]}"
-        PAGEWIDTH=$(any2mm $PAGEWIDTH $PAGEUNIT)
-        PAGEHEIGHT=$(any2mm $PAGEHEIGHT $PAGEUNIT)
+        PAGEHEIGHT="${BASH_REMATCH[3]}"
+        PAGEUNIT="${BASH_REMATCH[5]}"
+        PAGEWIDTH=$(any2mm "$PAGEWIDTH" "$PAGEUNIT")
+        PAGEHEIGHT=$(any2mm "$PAGEHEIGHT" "$PAGEUNIT")
       else
         echo "DEBUG: Custom PageSize RegEx failed. $regex" >&2
         exit 1
@@ -172,16 +177,11 @@ cupsPageSizeHandle() {
       ;;
     *)
       CUSTOMPAGE=true
-      DIMENSIONS=( $(getPddPageSize $PAGESIZE) )
-      if [ $? -ne 0 ]
-      then
-        echo "DEBUG: Failed to retrieve PageSize config for $PAGESIZE from PDD. Defaulting to A4." >&2
-        CUSTOMPAGE=false
-        PAGESIZE="A4"
-      else
-        PAGEWIDTH=$(points2mm ${DIMENSIONS[0]})
-        PAGEHEIGHT=$(points2mm ${DIMENSIONS[1]})
+      if ! DIMENSIONS=( $(getPddPageSize "$PAGESIZE") ); then
+        return 1
       fi
+      PAGEWIDTH=$(any2mm "${DIMENSIONS[0]}" pt) || return 1
+      PAGEHEIGHT=$(any2mm "${DIMENSIONS[1]}" pt) || return 1
       ;;
   esac
   
@@ -198,21 +198,69 @@ cupsGrayscaleHandle() {
   echo "$COLORSUPPORT"
 }
 
+# Render a disposable probe and return the measured receipt height in mm.
+# All diagnostics go to stderr; stdout contains only the calculated height.
+calculateReceiptHeight() {
+  local workdir=$1
+  shift
+  local -a render_options=("$@")
+  local probe_height=3000 bottom_margin=10 end_marker height
+  # The disposable probe includes a mark after the content so trailing block
+  # margins are measured as well. It never appears in the final PDF.
+  end_marker='var m=document.createElement("div"); m.style.cssText="display:block;clear:both;width:1px;height:1px;background:#000;margin:0;padding:0;border:0"; document.body.appendChild(m);'
+  # Measure one copy, even when the final job requests several copies.
+  wkhtmltopdf "${render_options[@]}" --copies 1 --page-height "$probe_height" \
+    --run-script "$end_marker" - - < "$workdir/receipt.html" > "$workdir/probe.pdf" || return $?
+  # Ghostscript is already used by gstoraster. Measuring the rendered PDF avoids
+  # differences between JavaScript's pre-print layout and Qt smart shrinking.
+  gs -q -dSAFER -dBATCH -dNOPAUSE -sDEVICE=bbox "$workdir/probe.pdf" \
+    >/dev/null 2> "$workdir/bounds.log" || return $?
+  height=$(awk -v probe="$probe_height" -v margin="$bottom_margin" '
+    /^%%HiResBoundingBox:/ { pages++; bottom=$3; right=$4; top=$5 }
+    END {
+      if (pages != 1 || right <= 0 || top <= 0) exit 1
+      # Preserve the top margin and add the bottom margin plus 1 mm tolerance.
+      height = probe - bottom * 25.4 / 72 + margin + 1
+      if (height <= 20 || height >= probe) exit 1
+      printf "%.1f", int(height * 10 + 0.999999) / 10
+    }
+  ' "$workdir/bounds.log") || {
+    echo "ERROR: Cannot measure a single receipt under ${probe_height} mm." >&2
+    cat "$workdir/bounds.log" >&2
+    return 1
+  }
+  echo "$height"
+}
+
 # Make sure we have enough options
 if [ $# != 5 -a $# != 6 ]; then
   echo "ERROR: $0 jobid user name nb options [filename]" >&2
   exit 1
 fi
 
+export LC_NUMERIC=C
 NB=$4
 OPTIONS=$5
-INFILE=$6
+INFILE=${6:--}
+
+# A job option overrides the PPD default; otherwise use fixed height.
+AUTOHEIGHT=$(getOption AutoHeight False)
+case "${AUTOHEIGHT,,}" in
+  true|false) ;;
+  *)
+    echo "ERROR: AutoHeight must be True or False, got $AUTOHEIGHT" >&2
+    exit 1
+    ;;
+esac
 
 # handle print copies
-WKOPTIONS="--copies $NB"
+WKOPTIONS=(--copies "$NB")
 
 # handle page sizes options
-RESULT=( $(cupsPageSizeHandle) )
+if ! PAGESETTINGS=$(cupsPageSizeHandle); then
+  exit 1
+fi
+read -r -a RESULT <<< "$PAGESETTINGS"
 CUSTOMPAGE=${RESULT[0]}
 PAGESIZE=${RESULT[1]}
 PAGEWIDTH=${RESULT[2]}
@@ -223,11 +271,11 @@ if [ "${CUSTOMPAGE,,}" = "true" ]
 then
   echo "DEBUG: PAGEWIDTH=${PAGEWIDTH}mm" >&2
   echo "DEBUG: PAGEHEIGHT=${PAGEHEIGHT}mm" >&2
-  WKOPTIONS+=" --page-width $PAGEWIDTH --page-height $PAGEHEIGHT"
+  WKOPTIONS+=(--page-width "$PAGEWIDTH")
 else
   if [ -n "$PAGESIZE" ] && [ "$PAGESIZE" != "A4" ]
   then
-    WKOPTIONS+=" --page-size $PAGESIZE"
+    WKOPTIONS+=(--page-size "$PAGESIZE")
   fi
 fi
 
@@ -236,23 +284,46 @@ COLORSUPPORT=$(cupsGrayscaleHandle)
 echo "DEBUG: COLORSUPPORT=$COLORSUPPORT" >&2
 if [ "${COLORSUPPORT,,}" = "false" ]
 then
-  WKOPTIONS+=" -g"
+  WKOPTIONS+=(-g)
 fi
 
-echo "INFO: Running command line for wkhtmltopdf. Options=$WKOPTIONS" >&2
+# Fail the job rather than passing an empty or truncated PDF to the next filter.
+set -euo pipefail
 
-set -meuo pipefail
+if [ "${CUSTOMPAGE,,}" = "true" ] && [ "${AUTOHEIGHT,,}" = "true" ]; then
+  for executable in wkhtmltopdf gs awk mktemp; do
+    command -v "$executable" >/dev/null || {
+      echo "ERROR: Missing executable: $executable" >&2
+      exit 1
+    }
+  done
+  WORKDIR=$(mktemp -d "${TMPDIR:-/tmp}/wkhtmltopdfcupsfilter.XXXXXXXX")
+  trap 'rm -rf -- "$WORKDIR"' EXIT
+  # Preserve stdin exactly; both wkhtmltopdf processes read the same input.
+  if [ "$INFILE" = "-" ]; then
+    cat > "$WORKDIR/receipt.html"
+  else
+    cat -- "$INFILE" > "$WORKDIR/receipt.html"
+  fi
 
-if [ -z $INFILE ]
-then
-  INFILE="-"
+  # Use the same margins for measuring and final rendering.
+  WKOPTIONS+=(--margin-left 10 --margin-right 10 --margin-top 10 --margin-bottom 10)
+  PAGEHEIGHT=$(calculateReceiptHeight "$WORKDIR" "${WKOPTIONS[@]}")
+  echo "INFO: Receipt PDF: ${PAGEWIDTH} x ${PAGEHEIGHT} mm (two wkhtmltopdf passes)." >&2
+  # Do not write partial output to CUPS if the second rendering fails.
+  wkhtmltopdf "${WKOPTIONS[@]}" --page-height "$PAGEHEIGHT" - - \
+    < "$WORKDIR/receipt.html" > "$WORKDIR/receipt.pdf"
+  cat "$WORKDIR/receipt.pdf"
+else
+  # Fixed custom sizes and standard office formats use a single rendering pass.
+  if [ "${CUSTOMPAGE,,}" = "true" ]; then
+    WKOPTIONS+=(--page-height "$PAGEHEIGHT")
+  fi
+  echo "INFO: Running wkhtmltopdf. Options=${WKOPTIONS[*]}" >&2
+  # Qt needs a local pipe to reopen stdout; cat writes to the inherited CUPS fd.
+  if [ "$INFILE" = "-" ]; then
+    wkhtmltopdf "${WKOPTIONS[@]}" - - | cat
+  else
+    wkhtmltopdf "${WKOPTIONS[@]}" - - < "$INFILE" | cat
+  fi
 fi
-
-wkhtmltopdfCmd() {
-  FILEDATA=$(cat $INFILE)
-  wkhtmltopdf $WKOPTIONS - - <<< $FILEDATA
-}
-(wkhtmltopdfCmd) | cat
-
-echo "INFO: Ready" >&2
-exit 0

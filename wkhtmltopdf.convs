@@ -1,0 +1,6 @@
+# Convert receipt HTML to PDF using the installed paper-size-aware filter.
+text/html application/pdf 0 wkhtmltopdfcupsfilter
+
+# universal uses the original CONTENT_TYPE=text/html after HTML-to-PDF conversion
+# and renders the PDF bytes as text. Ghostscript detects the actual PDF input.
+application/pdf application/vnd.cups-raster 0 gstoraster
